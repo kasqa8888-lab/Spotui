@@ -152,8 +152,9 @@ class CurrentSongState @Inject constructor() {
         _playingState.value = playingState
         _songIndex.value = songIndex
         _songId.value = songId
-        com.music.spotui.widget.PlayerWidgetProvider.requestUpdate(
-            com.music.spotui.MyApplication.instance)
+        com.music.spotui.widget.PlayerWidgetProvider.onTrackChanged(
+            com.music.spotui.MyApplication.instance,
+            _queue.value.firstOrNull { it.id == songId }, playingState)
         // Feed the system media notification (MediaSession) with the current track.
         SongPlayer.setNowPlayingMeta(title, singer, coverUri)
         // Persist the current track so a fresh launch can restore the session.
