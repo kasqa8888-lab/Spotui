@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -14,6 +15,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.widget.RemoteViews
 import androidx.media3.session.MediaController
+import androidx.palette.graphics.Palette
 import androidx.media3.session.SessionToken
 import com.bumptech.glide.Glide
 import com.music.spotui.MainActivity
@@ -92,6 +94,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         private val ContextCompatExecutor = java.util.concurrent.Executor { it.run() }
         private val worker = Executors.newSingleThreadExecutor()
         private const val COVER_PX = 256
+        private const val DEFAULT_BG = 0xFF202020.toInt()
+        @Volatile private var cachedBg: Int = DEFAULT_BG
 
         // Cover is only re-downloaded when the URL changes.
         @Volatile private var cachedCoverUrl: String = ""
@@ -135,6 +139,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             val cover = if (hasTrack) loadCover(context, coverUrl) else null
             if (cover != null) views.setImageViewBitmap(R.id.widget_cover, cover)
             else views.setImageViewResource(R.id.widget_cover, R.mipmap.ic_launcher)
+            // Background follows the cover (dark shade of its dominant colour).
+            views.setInt(R.id.widget_bg, "setColorFilter", if (cover != null) cachedBg else DEFAULT_BG)
 
             views.setOnClickPendingIntent(R.id.widget_prev, controlIntent(context, ACTION_PREV, 1))
             views.setOnClickPendingIntent(R.id.widget_play, controlIntent(context, ACTION_PLAY_PAUSE, 2))
@@ -164,10 +170,24 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             val bitmap = runCatching {
                 Glide.with(context).asBitmap().load(url)
                     .submit(COVER_PX, COVER_PX).get(10, TimeUnit.SECONDS)
-            }.getOrNull()?.let { rounded(it) }
+            }.getOrNull()
+            cachedBg = bitmap?.let { darkShade(it) } ?: DEFAULT_BG
+            cachedCover = bitmap?.let { rounded(it) }
             cachedCoverUrl = url
-            cachedCover = bitmap
-            return bitmap
+            return cachedCover
+        }
+
+        /** A dark, slightly desaturated version of the cover's dominant colour, so white text stays readable. */
+        private fun darkShade(src: Bitmap): Int {
+            val base = runCatching {
+                val p = Palette.from(src).maximumColorCount(12).generate()
+                p.getDarkMutedColor(p.getMutedColor(p.getDominantColor(DEFAULT_BG)))
+            }.getOrDefault(DEFAULT_BG)
+            val hsv = FloatArray(3)
+            Color.colorToHSV(base, hsv)
+            hsv[1] = (hsv[1] * 0.8f).coerceAtMost(0.7f)
+            hsv[2] = hsv[2].coerceIn(0.18f, 0.36f)
+            return Color.HSVToColor(hsv)
         }
 
         /** Rounded square, since RemoteViews can't clip an ImageView on every API level. */
@@ -180,7 +200,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                     Shader.TileMode.CLAMP, Shader.TileMode.CLAMP,
                 )
             }
-            val r = size * 0.1f
+            val r = size * 0.08f
             Canvas(out).drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), r, r, paint)
             return out
         }
