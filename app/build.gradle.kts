@@ -33,6 +33,14 @@ android {
     val releaseKeys = rootProject.file("keystore.properties").takeIf { it.exists() }
         ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
     signingConfigs {
+        // Fixed debug key (CI machines generate a new one every run, which made each
+        // build refuse to update the previous one).
+        getByName("debug") {
+            storeFile = file("stable-debug.ks")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (releaseKeys != null) create("release") {
             storeFile = rootProject.file(releaseKeys.getProperty("storeFile"))
             storePassword = releaseKeys.getProperty("storePassword")

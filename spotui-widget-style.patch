@@ -1,0 +1,278 @@
+diff --git a/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt b/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt
+index 1c1dd1f..5bb0575 100644
+--- a/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt
++++ b/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt
+@@ -7,6 +7,7 @@ import android.content.ComponentName
+ import android.content.Context
+ import android.content.Intent
+ import android.graphics.Bitmap
++import android.graphics.Color
+ import android.graphics.BitmapShader
+ import android.graphics.Canvas
+ import android.graphics.Paint
+@@ -14,6 +15,7 @@ import android.graphics.RectF
+ import android.graphics.Shader
+ import android.widget.RemoteViews
+ import androidx.media3.session.MediaController
++import androidx.palette.graphics.Palette
+ import androidx.media3.session.SessionToken
+ import com.bumptech.glide.Glide
+ import com.music.spotui.MainActivity
+@@ -92,6 +94,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
+         private val ContextCompatExecutor = java.util.concurrent.Executor { it.run() }
+         private val worker = Executors.newSingleThreadExecutor()
+         private const val COVER_PX = 256
++        private const val DEFAULT_BG = 0xFF202020.toInt()
++        @Volatile private var cachedBg: Int = DEFAULT_BG
+ 
+         // Cover is only re-downloaded when the URL changes.
+         @Volatile private var cachedCoverUrl: String = ""
+@@ -135,6 +139,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
+             val cover = if (hasTrack) loadCover(context, coverUrl) else null
+             if (cover != null) views.setImageViewBitmap(R.id.widget_cover, cover)
+             else views.setImageViewResource(R.id.widget_cover, R.mipmap.ic_launcher)
++            // Background follows the cover (dark shade of its dominant colour).
++            views.setInt(R.id.widget_bg, "setColorFilter", if (cover != null) cachedBg else DEFAULT_BG)
+ 
+             views.setOnClickPendingIntent(R.id.widget_prev, controlIntent(context, ACTION_PREV, 1))
+             views.setOnClickPendingIntent(R.id.widget_play, controlIntent(context, ACTION_PLAY_PAUSE, 2))
+@@ -164,10 +170,24 @@ class PlayerWidgetProvider : AppWidgetProvider() {
+             val bitmap = runCatching {
+                 Glide.with(context).asBitmap().load(url)
+                     .submit(COVER_PX, COVER_PX).get(10, TimeUnit.SECONDS)
+-            }.getOrNull()?.let { rounded(it) }
++            }.getOrNull()
++            cachedBg = bitmap?.let { darkShade(it) } ?: DEFAULT_BG
++            cachedCover = bitmap?.let { rounded(it) }
+             cachedCoverUrl = url
+-            cachedCover = bitmap
+-            return bitmap
++            return cachedCover
++        }
++
++        /** A dark, slightly desaturated version of the cover's dominant colour, so white text stays readable. */
++        private fun darkShade(src: Bitmap): Int {
++            val base = runCatching {
++                val p = Palette.from(src).maximumColorCount(12).generate()
++                p.getDarkMutedColor(p.getMutedColor(p.getDominantColor(DEFAULT_BG)))
++            }.getOrDefault(DEFAULT_BG)
++            val hsv = FloatArray(3)
++            Color.colorToHSV(base, hsv)
++            hsv[1] = (hsv[1] * 0.8f).coerceAtMost(0.7f)
++            hsv[2] = hsv[2].coerceIn(0.18f, 0.36f)
++            return Color.HSVToColor(hsv)
+         }
+ 
+         /** Rounded square, since RemoteViews can't clip an ImageView on every API level. */
+@@ -180,7 +200,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
+                     Shader.TileMode.CLAMP, Shader.TileMode.CLAMP,
+                 )
+             }
+-            val r = size * 0.1f
++            val r = size * 0.08f
+             Canvas(out).drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), r, r, paint)
+             return out
+         }
+diff --git a/app/src/main/res/drawable/widget_background.xml b/app/src/main/res/drawable/widget_background.xml
+index 05e471a..2ad8215 100644
+--- a/app/src/main/res/drawable/widget_background.xml
++++ b/app/src/main/res/drawable/widget_background.xml
+@@ -1,5 +1,5 @@
+ <shape xmlns:android="http://schemas.android.com/apk/res/android"
+     android:shape="rectangle">
+-    <solid android:color="#FF181818" />
+-    <corners android:radius="20dp" />
++    <solid android:color="#FFFFFFFF" />
++    <corners android:radius="22dp" />
+ </shape>
+diff --git a/app/src/main/res/drawable/widget_play_background.xml b/app/src/main/res/drawable/widget_play_background.xml
+index e9ba873..ce498cb 100644
+--- a/app/src/main/res/drawable/widget_play_background.xml
++++ b/app/src/main/res/drawable/widget_play_background.xml
+@@ -1,4 +1,4 @@
+ <shape xmlns:android="http://schemas.android.com/apk/res/android"
+     android:shape="oval">
+-    <solid android:color="#FF1ED760" />
++    <solid android:color="#FFFFFFFF" />
+ </shape>
+diff --git a/app/src/main/res/layout/widget_player.xml b/app/src/main/res/layout/widget_player.xml
+index 03207d0..98fae0b 100644
+--- a/app/src/main/res/layout/widget_player.xml
++++ b/app/src/main/res/layout/widget_player.xml
+@@ -1,87 +1,105 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+     android:id="@+id/widget_root"
+     android:layout_width="match_parent"
+-    android:layout_height="match_parent"
+-    android:background="@drawable/widget_background"
+-    android:gravity="center_vertical"
+-    android:orientation="horizontal"
+-    android:padding="12dp">
++    android:layout_height="match_parent">
+ 
++    <!-- Tinted with the cover's dark colour by the provider. -->
+     <ImageView
+-        android:id="@+id/widget_cover"
+-        android:layout_width="86dp"
+-        android:layout_height="86dp"
++        android:id="@+id/widget_bg"
++        android:layout_width="match_parent"
++        android:layout_height="match_parent"
+         android:contentDescription="@null"
+-        android:scaleType="centerCrop"
+-        android:src="@mipmap/ic_launcher" />
++        android:scaleType="fitXY"
++        android:src="@drawable/widget_background" />
+ 
+     <LinearLayout
+-        android:layout_width="0dp"
+-        android:layout_height="wrap_content"
+-        android:layout_marginStart="12dp"
+-        android:layout_weight="1"
+-        android:orientation="vertical">
++        android:layout_width="match_parent"
++        android:layout_height="match_parent"
++        android:gravity="center_vertical"
++        android:orientation="horizontal"
++        android:padding="10dp">
+ 
+-        <TextView
+-            android:id="@+id/widget_title"
+-            android:layout_width="match_parent"
+-            android:layout_height="wrap_content"
+-            android:ellipsize="end"
+-            android:maxLines="1"
+-            android:text="@string/widget_nothing_playing"
+-            android:textColor="#FFFFFFFF"
+-            android:textSize="15sp"
+-            android:textStyle="bold" />
+-
+-        <TextView
+-            android:id="@+id/widget_artist"
+-            android:layout_width="match_parent"
+-            android:layout_height="wrap_content"
+-            android:layout_marginTop="2dp"
+-            android:ellipsize="end"
+-            android:maxLines="1"
+-            android:text="@string/widget_open_app"
+-            android:textColor="#FFB3B3B3"
+-            android:textSize="13sp" />
++        <ImageView
++            android:id="@+id/widget_cover"
++            android:layout_width="92dp"
++            android:layout_height="92dp"
++            android:contentDescription="@null"
++            android:scaleType="centerCrop"
++            android:src="@mipmap/ic_launcher" />
+ 
+         <LinearLayout
+-            android:layout_width="match_parent"
+-            android:layout_height="wrap_content"
+-            android:layout_marginTop="8dp"
+-            android:gravity="center_vertical"
+-            android:orientation="horizontal">
++            android:layout_width="0dp"
++            android:layout_height="match_parent"
++            android:layout_marginStart="14dp"
++            android:layout_weight="1"
++            android:orientation="vertical">
++
++            <TextView
++                android:id="@+id/widget_title"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="4dp"
++                android:ellipsize="end"
++                android:maxLines="1"
++                android:text="@string/widget_nothing_playing"
++                android:textColor="#FFFFFFFF"
++                android:textSize="16sp"
++                android:textStyle="bold" />
++
++            <TextView
++                android:id="@+id/widget_artist"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="2dp"
++                android:ellipsize="end"
++                android:maxLines="1"
++                android:text="@string/widget_open_app"
++                android:textColor="#FFD0D0D0"
++                android:textSize="13sp" />
++
++            <View
++                android:layout_width="match_parent"
++                android:layout_height="0dp"
++                android:layout_weight="1" />
++
++            <LinearLayout
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:gravity="center_vertical"
++                android:orientation="horizontal">
+ 
+-            <ImageButton
+-                android:id="@+id/widget_prev"
+-                android:layout_width="40dp"
+-                android:layout_height="40dp"
+-                android:background="@null"
+-                android:contentDescription="@string/widget_previous"
+-                android:padding="8dp"
+-                android:src="@drawable/ic_widget_prev"
+-                android:tint="#FFFFFFFF" />
++                <ImageButton
++                    android:id="@+id/widget_prev"
++                    android:layout_width="40dp"
++                    android:layout_height="40dp"
++                    android:background="@null"
++                    android:contentDescription="@string/widget_previous"
++                    android:padding="8dp"
++                    android:src="@drawable/ic_widget_prev"
++                    android:tint="#FFFFFFFF" />
+ 
+-            <ImageButton
+-                android:id="@+id/widget_play"
+-                android:layout_width="44dp"
+-                android:layout_height="44dp"
+-                android:layout_marginStart="12dp"
+-                android:layout_marginEnd="12dp"
+-                android:background="@drawable/widget_play_background"
+-                android:contentDescription="@string/widget_play_pause"
+-                android:padding="9dp"
+-                android:src="@drawable/ic_widget_play" />
++                <ImageButton
++                    android:id="@+id/widget_play"
++                    android:layout_width="46dp"
++                    android:layout_height="46dp"
++                    android:layout_marginStart="10dp"
++                    android:layout_marginEnd="10dp"
++                    android:background="@drawable/widget_play_background"
++                    android:contentDescription="@string/widget_play_pause"
++                    android:padding="10dp"
++                    android:src="@drawable/ic_widget_play" />
+ 
+-            <ImageButton
+-                android:id="@+id/widget_next"
+-                android:layout_width="40dp"
+-                android:layout_height="40dp"
+-                android:background="@null"
+-                android:contentDescription="@string/widget_next"
+-                android:padding="8dp"
+-                android:src="@drawable/ic_widget_next"
+-                android:tint="#FFFFFFFF" />
++                <ImageButton
++                    android:id="@+id/widget_next"
++                    android:layout_width="40dp"
++                    android:layout_height="40dp"
++                    android:background="@null"
++                    android:contentDescription="@string/widget_next"
++                    android:padding="8dp"
++                    android:src="@drawable/ic_widget_next"
++                    android:tint="#FFFFFFFF" />
++            </LinearLayout>
+         </LinearLayout>
+     </LinearLayout>
+-</LinearLayout>
++</FrameLayout>
