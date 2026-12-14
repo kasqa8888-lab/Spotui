@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">spotui</string>
+    <string name="widget_description">Current track with play, pause and skip controls</string>
+    <string name="widget_nothing_playing">Nothing playing</string>
+    <string name="widget_open_app">Tap to open spotui</string>
+    <string name="widget_previous">Previous</string>
+    <string name="widget_play_pause">Play or pause</string>
+    <string name="widget_next">Next</string>
 </resources>

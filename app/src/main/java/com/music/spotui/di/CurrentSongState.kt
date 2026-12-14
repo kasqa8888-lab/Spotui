@@ -136,6 +136,8 @@ class CurrentSongState @Inject constructor() {
      *  system notification's pause button) back into the in-app UI. */
     fun updatePlayingState(playing: Boolean) {
         _playingState.value = playing
+        com.music.spotui.widget.PlayerWidgetProvider.requestUpdate(
+            com.music.spotui.MyApplication.instance)
     }
 
     fun updateLikeState(newLikeState : Boolean){
@@ -150,6 +152,8 @@ class CurrentSongState @Inject constructor() {
         _playingState.value = playingState
         _songIndex.value = songIndex
         _songId.value = songId
+        com.music.spotui.widget.PlayerWidgetProvider.requestUpdate(
+            com.music.spotui.MyApplication.instance)
         // Feed the system media notification (MediaSession) with the current track.
         SongPlayer.setNowPlayingMeta(title, singer, coverUri)
         // Persist the current track so a fresh launch can restore the session.

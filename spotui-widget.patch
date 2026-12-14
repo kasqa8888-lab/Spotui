@@ -1,0 +1,447 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 68247eb..d51bcef 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -51,6 +51,17 @@
+                 <action android:name="android.media.browse.MediaBrowserService" />
+             </intent-filter>
+         </service>
++        <receiver
++            android:name=".widget.PlayerWidgetProvider"
++            android:exported="true"
++            android:label="@string/app_name">
++            <intent-filter>
++                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
++            </intent-filter>
++            <meta-data
++                android:name="android.appwidget.provider"
++                android:resource="@xml/player_widget_info" />
++        </receiver>
+         <provider
+             android:name="androidx.core.content.FileProvider"
+             android:authorities="${applicationId}.files"
+diff --git a/app/src/main/java/com/music/spotui/di/CurrentSongState.kt b/app/src/main/java/com/music/spotui/di/CurrentSongState.kt
+index 0d91fec..d713ed0 100644
+--- a/app/src/main/java/com/music/spotui/di/CurrentSongState.kt
++++ b/app/src/main/java/com/music/spotui/di/CurrentSongState.kt
+@@ -136,6 +136,8 @@ class CurrentSongState @Inject constructor() {
+      *  system notification's pause button) back into the in-app UI. */
+     fun updatePlayingState(playing: Boolean) {
+         _playingState.value = playing
++        com.music.spotui.widget.PlayerWidgetProvider.requestUpdate(
++            com.music.spotui.MyApplication.instance)
+     }
+ 
+     fun updateLikeState(newLikeState : Boolean){
+@@ -150,6 +152,8 @@ class CurrentSongState @Inject constructor() {
+         _playingState.value = playingState
+         _songIndex.value = songIndex
+         _songId.value = songId
++        com.music.spotui.widget.PlayerWidgetProvider.requestUpdate(
++            com.music.spotui.MyApplication.instance)
+         // Feed the system media notification (MediaSession) with the current track.
+         SongPlayer.setNowPlayingMeta(title, singer, coverUri)
+         // Persist the current track so a fresh launch can restore the session.
+diff --git a/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt b/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt
+new file mode 100644
+index 0000000..1c1dd1f
+--- /dev/null
++++ b/app/src/main/java/com/music/spotui/widget/PlayerWidgetProvider.kt
+@@ -0,0 +1,188 @@
++package com.music.spotui.widget
++
++import android.app.PendingIntent
++import android.appwidget.AppWidgetManager
++import android.appwidget.AppWidgetProvider
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.graphics.Bitmap
++import android.graphics.BitmapShader
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.RectF
++import android.graphics.Shader
++import android.widget.RemoteViews
++import androidx.media3.session.MediaController
++import androidx.media3.session.SessionToken
++import com.bumptech.glide.Glide
++import com.music.spotui.MainActivity
++import com.music.spotui.R
++import com.music.spotui.di.CurrentSongState
++import com.music.spotui.ui.notification.PlaybackService
++import dagger.hilt.EntryPoint
++import dagger.hilt.InstallIn
++import dagger.hilt.android.EntryPointAccessors
++import dagger.hilt.components.SingletonComponent
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++
++/**
++ * Home-screen widget: cover, title/artist and previous / play-pause / next.
++ *
++ * It renders from [CurrentSongState] (refreshed by [requestUpdate], which the state
++ * holder calls on every track / play-state change) and sends the buttons through a
++ * [MediaController] on [PlaybackService], so next/previous use the in-app queue exactly
++ * like the notification and Android Auto do.
++ */
++class PlayerWidgetProvider : AppWidgetProvider() {
++
++    @EntryPoint
++    @InstallIn(SingletonComponent::class)
++    interface StateEntryPoint {
++        fun currentSongState(): CurrentSongState
++    }
++
++    override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) {
++        requestUpdate(context)
++    }
++
++    override fun onReceive(context: Context, intent: Intent) {
++        when (intent.action) {
++            ACTION_PREV, ACTION_PLAY_PAUSE, ACTION_NEXT -> handleControl(context, intent.action!!)
++            else -> super.onReceive(context, intent)
++        }
++    }
++
++    private fun handleControl(context: Context, action: String) {
++        val app = context.applicationContext
++        val pending = goAsync()
++        val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
++        val future = MediaController.Builder(app, token).buildAsync()
++        future.addListener({
++            try {
++                val controller = future.get()
++                when (action) {
++                    ACTION_PREV -> controller.seekToPrevious()
++                    ACTION_NEXT -> controller.seekToNext()
++                    else -> if (controller.isPlaying) controller.pause() else controller.play()
++                }
++                // Commands are queued to the session; release once they are sent.
++                MediaController.releaseFuture(future)
++            } catch (e: Exception) {
++                // No live player (app was killed): open the app instead of doing nothing.
++                openApp(app)
++            } finally {
++                pending.finish()
++            }
++        }, ContextCompatExecutor)
++    }
++
++    private fun openApp(context: Context) {
++        context.startActivity(
++            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        )
++    }
++
++    companion object {
++        const val ACTION_PREV = "com.music.spotui.widget.PREV"
++        const val ACTION_PLAY_PAUSE = "com.music.spotui.widget.PLAY_PAUSE"
++        const val ACTION_NEXT = "com.music.spotui.widget.NEXT"
++
++        private val ContextCompatExecutor = java.util.concurrent.Executor { it.run() }
++        private val worker = Executors.newSingleThreadExecutor()
++        private const val COVER_PX = 256
++
++        // Cover is only re-downloaded when the URL changes.
++        @Volatile private var cachedCoverUrl: String = ""
++        @Volatile private var cachedCover: Bitmap? = null
++
++        /** Re-render every placed widget from the current playback state. Cheap when none are placed. */
++        fun requestUpdate(context: Context) {
++            val app = context.applicationContext
++            val manager = AppWidgetManager.getInstance(app)
++            val ids = manager.getAppWidgetIds(ComponentName(app, PlayerWidgetProvider::class.java))
++            if (ids.isEmpty()) return
++            worker.execute {
++                runCatching { render(app, manager, ids) }
++            }
++        }
++
++        private fun render(context: Context, manager: AppWidgetManager, ids: IntArray) {
++            val state = EntryPointAccessors
++                .fromApplication(context, StateEntryPoint::class.java)
++                .currentSongState()
++            val title = state.title.value
++            val artist = state.singer.value
++            val coverUrl = state.coverUri.value
++            val playing = state.playingState.value
++            val hasTrack = title.isNotBlank()
++
++            val views = RemoteViews(context.packageName, R.layout.widget_player)
++            views.setTextViewText(
++                R.id.widget_title,
++                if (hasTrack) title else context.getString(R.string.widget_nothing_playing),
++            )
++            views.setTextViewText(
++                R.id.widget_artist,
++                if (hasTrack) artist else context.getString(R.string.widget_open_app),
++            )
++            views.setImageViewResource(
++                R.id.widget_play,
++                if (playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
++            )
++
++            val cover = if (hasTrack) loadCover(context, coverUrl) else null
++            if (cover != null) views.setImageViewBitmap(R.id.widget_cover, cover)
++            else views.setImageViewResource(R.id.widget_cover, R.mipmap.ic_launcher)
++
++            views.setOnClickPendingIntent(R.id.widget_prev, controlIntent(context, ACTION_PREV, 1))
++            views.setOnClickPendingIntent(R.id.widget_play, controlIntent(context, ACTION_PLAY_PAUSE, 2))
++            views.setOnClickPendingIntent(R.id.widget_next, controlIntent(context, ACTION_NEXT, 3))
++            val open = PendingIntent.getActivity(
++                context, 4,
++                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
++                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
++            )
++            views.setOnClickPendingIntent(R.id.widget_cover, open)
++            views.setOnClickPendingIntent(R.id.widget_title, open)
++            views.setOnClickPendingIntent(R.id.widget_artist, open)
++
++            manager.updateAppWidget(ids, views)
++        }
++
++        private fun controlIntent(context: Context, action: String, code: Int): PendingIntent =
++            PendingIntent.getBroadcast(
++                context, code,
++                Intent(context, PlayerWidgetProvider::class.java).setAction(action),
++                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
++            )
++
++        private fun loadCover(context: Context, url: String): Bitmap? {
++            if (url.isBlank()) return null
++            if (url == cachedCoverUrl) return cachedCover
++            val bitmap = runCatching {
++                Glide.with(context).asBitmap().load(url)
++                    .submit(COVER_PX, COVER_PX).get(10, TimeUnit.SECONDS)
++            }.getOrNull()?.let { rounded(it) }
++            cachedCoverUrl = url
++            cachedCover = bitmap
++            return bitmap
++        }
++
++        /** Rounded square, since RemoteViews can't clip an ImageView on every API level. */
++        private fun rounded(src: Bitmap): Bitmap {
++            val size = minOf(src.width, src.height)
++            val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
++            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++                shader = BitmapShader(
++                    Bitmap.createBitmap(src, (src.width - size) / 2, (src.height - size) / 2, size, size),
++                    Shader.TileMode.CLAMP, Shader.TileMode.CLAMP,
++                )
++            }
++            val r = size * 0.1f
++            Canvas(out).drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), r, r, paint)
++            return out
++        }
++    }
++}
+diff --git a/app/src/main/res/drawable/ic_widget_next.xml b/app/src/main/res/drawable/ic_widget_next.xml
+new file mode 100644
+index 0000000..f038e47
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_widget_next.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++  <path
++      android:pathData="M6,18l8.5,-6L6,6v12zM16,6v12h2V6h-2z"
++      android:fillColor="#FFFFFF"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_widget_pause.xml b/app/src/main/res/drawable/ic_widget_pause.xml
+new file mode 100644
+index 0000000..8f86194
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_widget_pause.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++  <path
++      android:pathData="M6,5h4v14H6zM14,5h4v14h-4z"
++      android:fillColor="#FF000000"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_widget_play.xml b/app/src/main/res/drawable/ic_widget_play.xml
+new file mode 100644
+index 0000000..771e23d
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_widget_play.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++  <path
++      android:pathData="M8,5v14l11,-7z"
++      android:fillColor="#FF000000"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_widget_prev.xml b/app/src/main/res/drawable/ic_widget_prev.xml
+new file mode 100644
+index 0000000..243b208
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_widget_prev.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++  <path
++      android:pathData="M6,6h2v12H6zM9.5,12l8.5,6V6z"
++      android:fillColor="#FFFFFF"/>
++</vector>
+diff --git a/app/src/main/res/drawable/widget_background.xml b/app/src/main/res/drawable/widget_background.xml
+new file mode 100644
+index 0000000..05e471a
+--- /dev/null
++++ b/app/src/main/res/drawable/widget_background.xml
+@@ -0,0 +1,5 @@
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="rectangle">
++    <solid android:color="#FF181818" />
++    <corners android:radius="20dp" />
++</shape>
+diff --git a/app/src/main/res/drawable/widget_play_background.xml b/app/src/main/res/drawable/widget_play_background.xml
+new file mode 100644
+index 0000000..e9ba873
+--- /dev/null
++++ b/app/src/main/res/drawable/widget_play_background.xml
+@@ -0,0 +1,4 @@
++<shape xmlns:android="http://schemas.android.com/apk/res/android"
++    android:shape="oval">
++    <solid android:color="#FF1ED760" />
++</shape>
+diff --git a/app/src/main/res/layout/widget_player.xml b/app/src/main/res/layout/widget_player.xml
+new file mode 100644
+index 0000000..03207d0
+--- /dev/null
++++ b/app/src/main/res/layout/widget_player.xml
+@@ -0,0 +1,87 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:id="@+id/widget_root"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="@drawable/widget_background"
++    android:gravity="center_vertical"
++    android:orientation="horizontal"
++    android:padding="12dp">
++
++    <ImageView
++        android:id="@+id/widget_cover"
++        android:layout_width="86dp"
++        android:layout_height="86dp"
++        android:contentDescription="@null"
++        android:scaleType="centerCrop"
++        android:src="@mipmap/ic_launcher" />
++
++    <LinearLayout
++        android:layout_width="0dp"
++        android:layout_height="wrap_content"
++        android:layout_marginStart="12dp"
++        android:layout_weight="1"
++        android:orientation="vertical">
++
++        <TextView
++            android:id="@+id/widget_title"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:ellipsize="end"
++            android:maxLines="1"
++            android:text="@string/widget_nothing_playing"
++            android:textColor="#FFFFFFFF"
++            android:textSize="15sp"
++            android:textStyle="bold" />
++
++        <TextView
++            android:id="@+id/widget_artist"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="2dp"
++            android:ellipsize="end"
++            android:maxLines="1"
++            android:text="@string/widget_open_app"
++            android:textColor="#FFB3B3B3"
++            android:textSize="13sp" />
++
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:gravity="center_vertical"
++            android:orientation="horizontal">
++
++            <ImageButton
++                android:id="@+id/widget_prev"
++                android:layout_width="40dp"
++                android:layout_height="40dp"
++                android:background="@null"
++                android:contentDescription="@string/widget_previous"
++                android:padding="8dp"
++                android:src="@drawable/ic_widget_prev"
++                android:tint="#FFFFFFFF" />
++
++            <ImageButton
++                android:id="@+id/widget_play"
++                android:layout_width="44dp"
++                android:layout_height="44dp"
++                android:layout_marginStart="12dp"
++                android:layout_marginEnd="12dp"
++                android:background="@drawable/widget_play_background"
++                android:contentDescription="@string/widget_play_pause"
++                android:padding="9dp"
++                android:src="@drawable/ic_widget_play" />
++
++            <ImageButton
++                android:id="@+id/widget_next"
++                android:layout_width="40dp"
++                android:layout_height="40dp"
++                android:background="@null"
++                android:contentDescription="@string/widget_next"
++                android:padding="8dp"
++                android:src="@drawable/ic_widget_next"
++                android:tint="#FFFFFFFF" />
++        </LinearLayout>
++    </LinearLayout>
++</LinearLayout>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 213ccdb..ef8db50 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,3 +1,9 @@
+ <resources>
+     <string name="app_name">spotui</string>
++    <string name="widget_description">Current track with play, pause and skip controls</string>
++    <string name="widget_nothing_playing">Nothing playing</string>
++    <string name="widget_open_app">Tap to open spotui</string>
++    <string name="widget_previous">Previous</string>
++    <string name="widget_play_pause">Play or pause</string>
++    <string name="widget_next">Next</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/xml/player_widget_info.xml b/app/src/main/res/xml/player_widget_info.xml
+new file mode 100644
+index 0000000..caab3e8
+--- /dev/null
++++ b/app/src/main/res/xml/player_widget_info.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
++    android:description="@string/widget_description"
++    android:initialLayout="@layout/widget_player"
++    android:minWidth="250dp"
++    android:minHeight="110dp"
++    android:minResizeWidth="250dp"
++    android:minResizeHeight="110dp"
++    android:previewLayout="@layout/widget_player"
++    android:resizeMode="horizontal|vertical"
++    android:targetCellWidth="4"
++    android:targetCellHeight="2"
++    android:updatePeriodMillis="0"
++    android:widgetCategory="home_screen" />
