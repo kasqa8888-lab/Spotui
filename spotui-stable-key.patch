@@ -1,0 +1,78 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 379690b..ce9521b 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -33,6 +33,14 @@ android {
+     val releaseKeys = rootProject.file("keystore.properties").takeIf { it.exists() }
+         ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
+     signingConfigs {
++        // Fixed debug key (CI machines generate a new one every run, which made each
++        // build refuse to update the previous one).
++        getByName("debug") {
++            storeFile = file("stable-debug.ks")
++            storePassword = "android"
++            keyAlias = "androiddebugkey"
++            keyPassword = "android"
++        }
+         if (releaseKeys != null) create("release") {
+             storeFile = rootProject.file(releaseKeys.getProperty("storeFile"))
+             storePassword = releaseKeys.getProperty("storePassword")
+diff --git a/app/stable-debug.ks b/app/stable-debug.ks
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bf1059cc6dfcc3b3f984821a5bb1abf8abe9375
+GIT binary patch
+literal 2666
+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
+
+literal 0
+HcmV?d00001
+
