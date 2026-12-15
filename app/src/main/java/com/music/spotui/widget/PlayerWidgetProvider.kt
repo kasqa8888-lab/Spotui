@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
@@ -56,6 +57,13 @@ class PlayerWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) {
+        requestUpdate(context)
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context, manager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle,
+    ) {
+        super.onAppWidgetOptionsChanged(context, manager, appWidgetId, newOptions)
         requestUpdate(context)
     }
 
@@ -179,7 +187,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             heldController = future
             mainHandler.postDelayed(releaseHeld, 30_000)
         }
-        private const val COVER_PX = 192
+        private const val COVER_PX = 256
         private const val THUMB_PX = 192
         private const val DEFAULT_BG = 0xFF202020.toInt()
         private const val MAX_RECENTS = 8
@@ -188,7 +196,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         private const val KEY_RECENTS = "recents"
 
         private val recentIds = intArrayOf(
-            R.id.widget_recent_0, R.id.widget_recent_1, R.id.widget_recent_2,
+            R.id.widget_recent_0, R.id.widget_recent_1, R.id.widget_recent_2, R.id.widget_recent_3,
         )
 
         // Small caches so a track change doesn't re-decode every thumbnail.
@@ -212,51 +220,108 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             worker.execute { runCatching { render(app, manager, ids) } }
         }
 
+        /** One layout per size class; the provider also trims parts to the exact width. */
+        private enum class Tier(val layout: Int, val maxRecents: Int) {
+            COMPACT(R.layout.widget_player_compact, 0),
+            MEDIUM(R.layout.widget_player_medium, 0),
+            FULL(R.layout.widget_player, 3),
+            LARGE(R.layout.widget_player_large, 4),
+        }
+
+        private fun tierFor(heightDp: Int): Tier = when {
+            heightDp < 110 -> Tier.COMPACT
+            heightDp < 180 -> Tier.MEDIUM
+            heightDp < 250 -> Tier.FULL
+            else -> Tier.LARGE
+        }
+
+        private class Snapshot(
+            val title: String,
+            val artist: String,
+            val playing: Boolean,
+            val hasTrack: Boolean,
+            val cover: Bitmap?,
+            val bg: Int,
+            val recents: List<Pair<SongsModel, Bitmap?>>,
+        )
+
         private fun render(context: Context, manager: AppWidgetManager, ids: IntArray) {
             val state = EntryPointAccessors
                 .fromApplication(context, StateEntryPoint::class.java)
                 .currentSongState()
             val title = state.title.value
-            val artist = state.singer.value
             val coverUrl = state.coverUri.value
-            val playing = state.playingState.value
             val currentId = state.songId.value
             val hasTrack = title.isNotBlank()
 
-            val views = RemoteViews(context.packageName, R.layout.widget_player)
+            val snap = Snapshot(
+                title = title,
+                artist = state.singer.value,
+                playing = state.playingState.value,
+                hasTrack = hasTrack,
+                cover = if (hasTrack) loadRounded(context, coverUrl, COVER_PX) else null,
+                bg = if (hasTrack) backgroundFor(context, coverUrl) else DEFAULT_BG,
+                recents = loadRecents(context).filter { it.id != currentId }.take(4)
+                    .map { it to loadRounded(context, it.coverUri, THUMB_PX) },
+            )
+
+            // Each placed widget is sized on its own: pick the layout and trim it to fit.
+            ids.forEach { id ->
+                val o = manager.getAppWidgetOptions(id)
+                val w = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0).takeIf { it > 0 } ?: 250
+                val h = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0).takeIf { it > 0 } ?: 170
+                manager.updateAppWidget(id, build(context, snap, tierFor(h), w))
+            }
+        }
+
+        private fun build(context: Context, d: Snapshot, tier: Tier, widthDp: Int): RemoteViews {
+            val views = RemoteViews(context.packageName, tier.layout)
             views.setTextViewText(
                 R.id.widget_title,
-                if (hasTrack) title else context.getString(R.string.widget_nothing_playing),
+                if (d.hasTrack) d.title else context.getString(R.string.widget_nothing_playing),
             )
             views.setTextViewText(
                 R.id.widget_artist,
-                if (hasTrack) artist else context.getString(R.string.widget_open_app),
+                if (d.hasTrack) d.artist else context.getString(R.string.widget_open_app),
             )
             views.setImageViewResource(
                 R.id.widget_play,
-                if (playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
+                if (d.playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
             )
-
-            val cover = if (hasTrack) loadRounded(context, coverUrl, COVER_PX) else null
-            if (cover != null) views.setImageViewBitmap(R.id.widget_cover, cover)
+            if (d.cover != null) views.setImageViewBitmap(R.id.widget_cover, d.cover)
             else views.setImageViewResource(R.id.widget_cover, R.mipmap.ic_launcher)
-            // Background follows the cover (dark shade of its dominant colour).
-            views.setInt(
-                R.id.widget_bg, "setColorFilter",
-                if (hasTrack) backgroundFor(context, coverUrl) else DEFAULT_BG,
-            )
+            views.setInt(R.id.widget_bg, "setColorFilter", d.bg)
 
-            // Last played tracks (not the one playing now); tap to play.
-            val recents = loadRecents(context).filter { it.id != currentId }.take(SHOWN_RECENTS)
-            recentIds.forEachIndexed { slot, viewId ->
-                val song = recents.getOrNull(slot)
-                val thumb = song?.let { loadRounded(context, it.coverUri, THUMB_PX) }
-                if (song != null && thumb != null) {
-                    views.setViewVisibility(viewId, View.VISIBLE)
-                    views.setImageViewBitmap(viewId, thumb)
-                    views.setOnClickPendingIntent(viewId, recentIntent(context, slot, song.id))
-                } else {
-                    views.setViewVisibility(viewId, View.INVISIBLE)
+            // Trim to the width: the artist line goes first, then the app icon, and a
+            // one-row widget drops previous/next when there is no room for them.
+            views.setViewVisibility(R.id.widget_artist, if (widthDp < 150) View.GONE else View.VISIBLE)
+            if (tier == Tier.COMPACT) {
+                val showSkip = if (widthDp < 250) View.GONE else View.VISIBLE
+                views.setViewVisibility(R.id.widget_prev, showSkip)
+                views.setViewVisibility(R.id.widget_next, showSkip)
+            } else {
+                views.setViewVisibility(R.id.widget_logo, if (widthDp < 190) View.GONE else View.VISIBLE)
+            }
+
+            // Recently played row (taller layouts only); fewer covers when narrow.
+            if (tier.maxRecents > 0) {
+                val visibleSlots = when (tier) {
+                    Tier.FULL -> if (widthDp < 200) 2 else 3
+                    else -> if (widthDp < 240) 2 else if (widthDp < 330) 3 else 4
+                }
+                for (slot in 0 until tier.maxRecents) {
+                    val viewId = recentIds[slot]
+                    val item = d.recents.getOrNull(slot)
+                    val thumb = item?.second
+                    when {
+                        slot >= visibleSlots -> views.setViewVisibility(viewId, View.GONE)
+                        item != null && thumb != null -> {
+                            views.setViewVisibility(viewId, View.VISIBLE)
+                            views.setImageViewBitmap(viewId, thumb)
+                            views.setOnClickPendingIntent(viewId, recentIntent(context, slot, item.first.id))
+                        }
+                        else -> views.setViewVisibility(viewId, View.INVISIBLE)
+                    }
                 }
             }
 
@@ -271,9 +336,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.widget_cover, open)
             views.setOnClickPendingIntent(R.id.widget_title, open)
             views.setOnClickPendingIntent(R.id.widget_artist, open)
-            views.setOnClickPendingIntent(R.id.widget_logo, open)
-
-            manager.updateAppWidget(ids, views)
+            if (tier != Tier.COMPACT) views.setOnClickPendingIntent(R.id.widget_logo, open)
+            return views
         }
 
         private fun controlIntent(context: Context, action: String, code: Int): PendingIntent =
