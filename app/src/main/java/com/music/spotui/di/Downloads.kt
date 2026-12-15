@@ -291,18 +291,32 @@ object Downloads {
 
         val query = song.url
         // Resolve a fresh network stream URL (bypass any local-file short-circuit),
-        // walking the ranked video candidates like playback does.
-        val playback = SongPlayer.resolveYtPlayback(query, dlQuality.audioQuality, appContext) ?: run {
+        // walking the ranked video candidates like playback does. If that fails, try
+        // what playback itself would use (the track's alternative stream, or the URL
+        // it already resolved), then one more pass at the streaming quality: tracks
+        // that play fine used to fail here when YouTube refused the download-quality
+        // request or rate-limited a burst of concurrent resolves.
+        var streamUrl = SongPlayer.resolveYtPlayback(query, dlQuality.audioQuality, appContext)?.streamUrl
+        if (streamUrl == null) streamUrl = SongPlayer.fallbackStreamForDownload(query, appContext)
+        if (streamUrl == null) {
+            kotlinx.coroutines.delay(3_000)
+            val streaming = com.music.spotui.data.preferences.currentStreamingQuality(appContext)
+            streamUrl = SongPlayer.resolveYtPlayback(query, streaming.audioQuality, appContext)?.streamUrl
+        }
+        if (streamUrl == null) {
             if (ytFirst && downloadDeezerRaw(song, appContext, heldDeezer!!)) return true
             lastDownloadError = "Couldn't resolve a stream"
             return false
         }
 
         val dir = java.io.File(appContext.filesDir, "downloads").apply { mkdirs() }
-        val outFile = java.io.File(dir, "${song.id}.m4a")
+        val ext = if (streamUrl.startsWith("file://")) {
+            streamUrl.substringBefore('?').substringAfterLast('.', "m4a").takeIf { it.length in 2..5 } ?: "m4a"
+        } else "m4a"
+        val outFile = java.io.File(dir, "${song.id}.$ext")
         val tmpFile = java.io.File(dir, "${song.id}.part")
 
-        if (!httpDownloadRanged(playback.streamUrl, tmpFile, song.url)) {
+        if (!httpDownloadRanged(streamUrl, tmpFile, song.url)) {
             runCatching { tmpFile.delete() }
             return false
         }

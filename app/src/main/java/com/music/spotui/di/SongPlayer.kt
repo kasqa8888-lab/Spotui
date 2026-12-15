@@ -1369,6 +1369,27 @@ object SongPlayer {
             resolveYtPlaybackUnbounded(query, audioQuality, appContext)
         } ?: null.also { Log.w(TAG, "YouTube resolve failed or timed out for: ${searchTextForPlayback(query)}") }
 
+    /**
+     * A stream URL for a download when its own YouTube resolve failed, taken from what
+     * playback itself would use: the track's alternative stream (user-picked source),
+     * or the network URL already resolved for it this session. Null when there is none.
+     */
+    internal suspend fun fallbackStreamForDownload(query: String, appContext: Context): String? {
+        alternativeStreamForPlayback(query, appContext)?.let { alt ->
+            when {
+                alt.isLocal ->
+                    alt.value.takeIf { it.startsWith("file://") }?.let { return it }
+                alt.isYouTube -> {
+                    val quality = com.music.spotui.data.preferences.currentStreamingQuality(appContext)
+                    resolveYtPlayback(alt.value, quality.audioQuality, appContext)?.let { return it.streamUrl }
+                }
+            }
+        }
+        val cached = streamCache[query]
+        if (cached != null && cached.startsWith("http") && sourceCache[query] == "YouTube") return cached
+        return null
+    }
+
     private suspend fun resolveYtPlaybackUnbounded(
         query: String,
         audioQuality: com.metrolist.music.constants.AudioQuality,
