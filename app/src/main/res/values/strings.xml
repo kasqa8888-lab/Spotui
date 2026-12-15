@@ -7,4 +7,5 @@
     <string name="widget_play_pause">Play or pause</string>
     <string name="widget_next">Next</string>
     <string name="widget_recent">Recently played</string>
+    <string name="widget_no_downloads">No downloaded tracks yet</string>
 </resources>

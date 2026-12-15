@@ -13,12 +13,16 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import android.view.View
 import android.widget.RemoteViews
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.palette.graphics.Palette
 import com.bumptech.glide.Glide
+import com.google.common.util.concurrent.ListenableFuture
 import com.music.spotui.MainActivity
 import com.music.spotui.R
 import com.music.spotui.data.entity.SongsModel
@@ -65,6 +69,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
 
     private fun handleControl(context: Context, action: String) {
         val app = context.applicationContext
+        // App closed, nothing loaded: play pressed => shuffle the downloaded tracks.
+        if (action == ACTION_PLAY_PAUSE && nothingLoaded(app) && shufflePlayDownloads(app)) return
         val pending = goAsync()
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
         val future = MediaController.Builder(app, token).buildAsync()
@@ -84,6 +90,46 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                 pending.finish()
             }
         }, java.util.concurrent.Executor { it.run() })
+    }
+
+    private fun nothingLoaded(app: Context): Boolean =
+        EntryPointAccessors.fromApplication(app, StateEntryPoint::class.java)
+            .currentSongState().title.value.isBlank()
+
+    /**
+     * Starts a random downloaded track and queues the rest of them shuffled, without
+     * showing the app: connecting the controller brings up [PlaybackService] (and the
+     * player) in the background, then the queue is started exactly like the in-app
+     * shuffle button does. Downloaded tracks play from local files, so this works
+     * offline and starts fast. Returns false only if it couldn't even try.
+     */
+    private fun shufflePlayDownloads(app: Context): Boolean {
+        val songs = com.music.spotui.data.preferences.getDownloadedSongs(app)
+            .filter { com.music.spotui.data.preferences.downloadedPathForQuery(app, it.url) != null }
+        if (songs.isEmpty()) {
+            Toast.makeText(app, R.string.widget_no_downloads, Toast.LENGTH_LONG).show()
+            return true
+        }
+        val pending = goAsync()
+        val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+        val future = MediaController.Builder(app, token).buildAsync()
+        future.addListener({
+            try {
+                future.get() // connected: the service and the player are up
+                val state = EntryPointAccessors.fromApplication(app, StateEntryPoint::class.java).currentSongState()
+                val first = state.startShuffled(songs)
+                if (first != null) {
+                    SongPlayer.playSong(first.url, app)
+                    state.updateSongState(first.coverUri, first.title, first.singer, true, first.id, 0, "Downloaded")
+                }
+                holdController(future)
+            } catch (e: Exception) {
+                openApp(app)
+            } finally {
+                pending.finish()
+            }
+        }, java.util.concurrent.Executor { it.run() })
+        return true
     }
 
     /** A recently-played cover was tapped: queue the recent list and start that track. */
@@ -117,6 +163,22 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         private const val EXTRA_SONG_ID = "song_id"
 
         private val worker = Executors.newSingleThreadExecutor()
+
+        // Keeps the service bound while a widget-started queue spins up in the background
+        // (so it is not torn down before playback begins), then lets go.
+        private var heldController: ListenableFuture<MediaController>? = null
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val releaseHeld = Runnable {
+            heldController?.let { MediaController.releaseFuture(it) }
+            heldController = null
+        }
+
+        private fun holdController(future: ListenableFuture<MediaController>) {
+            mainHandler.removeCallbacks(releaseHeld)
+            heldController?.let { MediaController.releaseFuture(it) }
+            heldController = future
+            mainHandler.postDelayed(releaseHeld, 30_000)
+        }
         private const val COVER_PX = 192
         private const val THUMB_PX = 192
         private const val DEFAULT_BG = 0xFF202020.toInt()
